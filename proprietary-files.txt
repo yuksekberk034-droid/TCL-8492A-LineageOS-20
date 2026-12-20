@@ -661,9 +661,9 @@ vendor/etc/init/fuelgauged_init.rc
 vendor/etc/vintf/manifest/android.hardware.health@2.1.xml
 
 # Keymaster
-vendor/bin/hw/android.hardware.keymaster@4.1-service.trustkernel
+# vendor/bin/hw/android.hardware.keymaster@4.1-service.trustkernel
 vendor/bin/hw/vendor.mediatek.hardware.keymaster_attestation@1.1-service
-vendor/etc/init/android.hardware.keymaster@4.1-service.trustkernel.rc
+# vendor/etc/init/android.hardware.keymaster@4.1-service.trustkernel.rc
 vendor/etc/init/vendor.mediatek.hardware.keymaster_attestation@1.1-service.rc
 vendor/lib/hw/kmsetkey.trustkernel.so
 vendor/lib/hw/vendor.mediatek.hardware.keymaster_attestation@1.1-impl.so
