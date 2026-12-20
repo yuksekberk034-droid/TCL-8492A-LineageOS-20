@@ -100,3 +100,8 @@ PRODUCT_SOONG_NAMESPACES += \
 
 # Inherit the proprietary files
 $(call inherit-product, vendor/tcl/Freyr_10_1_WiFi/Freyr_10_1_WiFi-vendor.mk)
+
+# Software Keymaster workaround (TrustKernel rejects unlocked bootloader)
+PRODUCT_PACKAGES += \
+    android.hardware.keymaster@4.0-service
+    
