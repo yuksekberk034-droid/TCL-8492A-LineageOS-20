@@ -43,7 +43,7 @@ permissions:
 
 env:
   MANIFEST_URL: "https://github.com/LineageOS/android.git"
-  MANIFEST_BRANCH: "lineage-20.0"
+  MANIFEST_BRANCH: "lineage-24.0"
   OUT_DIR: "/home/runner/out"
   USE_CCACHE: "0"
   WITH_TIDY: "false"
