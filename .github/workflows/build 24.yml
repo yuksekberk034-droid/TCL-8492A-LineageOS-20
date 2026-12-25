@@ -1,4 +1,4 @@
-name: Build LineageOS 20.0
+name: Build LineageOS 24.0
 
 on:
   workflow_dispatch:
