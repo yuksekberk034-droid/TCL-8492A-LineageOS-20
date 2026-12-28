@@ -1,4 +1,4 @@
-name: Build LineageOS 24.0
+name: Build CrDroid
 
 on:
   workflow_dispatch:
