@@ -180,6 +180,10 @@ jobs:
           git clone --depth=1 https://github.com/yuksekberk034-droid/LineageOS-workplace-EXPERIMENTAL.git "device/tcl/${{ inputs.device }}"
           git clone --depth=1 https://github.com/yuksekberk034-droid/TCL-8492A-Vendor-tree.git "vendor/tcl/${{ inputs.device }}"
 
+          echo "=== chromium-webview BEFORE cleanup ==="
+          ls -la external/chromium-webview || true
+          readlink -f external/chromium-webview/Android.mk || true
+
           repo manifest -o /tmp/build-manifest-snapshot.xml -r
           rm -rf .repo \
             prebuilts/*/darwin-x86 \
@@ -241,6 +245,12 @@ jobs:
               fi
             fi
           done
+
+          echo "=== chromium-webview AFTER cleanup ==="
+          ls -la external/chromium-webview || true
+          ls -la external/chromium-webview/prebuilt || true
+          readlink -f external/chromium-webview/Android.mk || true
+          find external/chromium-webview -xtype l -ls || true
 
           # If /mnt still has >10 GB free, move out/target/common there too
           MNT_FREE_KB=$(df -Pk /mnt | awk 'NR==2 {print $4}')
@@ -409,6 +419,11 @@ jobs:
             set_swap 12288
             source build/envsetup.sh
             lunch "lineage_${{ inputs.product }}-${{ inputs.build_type }}"
+            if [ -L external/chromium-webview/Android.mk ] && [ ! -e external/chromium-webview/Android.mk ]; then
+              echo "WARNING: external/chromium-webview/Android.mk is a broken symlink -> $(readlink external/chromium-webview/Android.mk)"
+              ls -la external/chromium-webview
+              exit 1
+            fi
             mka nothing
 
             # Stage 2: Downsize swap to 7 GB (covers the 6.3 GiB Ninja peak while freeing 5 GB disk space on /)
