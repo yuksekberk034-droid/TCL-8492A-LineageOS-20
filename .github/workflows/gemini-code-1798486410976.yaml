@@ -170,6 +170,16 @@ jobs:
               obj_name = name if name.endswith(".git") else f"{name}.git"
               items.append((path, obj_name))
 
+          print("=== Manifest entries matching chromium-webview ===", flush=True)
+          for p in root.findall("project"):
+              name = p.get("name") or ""
+              path = p.get("path") or name
+              if "chromium-webview" in name or "chromium-webview" in path:
+                  print(f"  path={path} name={name} groups={p.get('groups')} rev={p.get('revision')}", flush=True)
+
+          # Sync parent directories before nested child repos (e.g. chromium-webview before prebuilt/*)
+          items.sort(key=lambda x: (x[0].count("/"), x[0]))
+
           batch_size = 40
           total = len(items)
           total_batches = (total + batch_size - 1) // batch_size
@@ -210,6 +220,15 @@ jobs:
 
               if (b_idx + 1) % 5 == 0 or (b_start + batch_size) >= total:
                   subprocess.run(["df", "-h", "/", "/mnt"])
+
+          cw_dir = Path("external/chromium-webview")
+          cw_mk = cw_dir / "Android.mk"
+          print(f"=== Post-sync check: {cw_mk} ===", flush=True)
+          print(f"  dir_exists={cw_dir.exists()} mk_exists={cw_mk.exists()} mk_is_symlink={cw_mk.is_symlink()}", flush=True)
+          if cw_mk.is_symlink() and not cw_mk.exists():
+              print(f"  DANGLING SYMLINK target -> {cw_mk.readlink()}", flush=True)
+          elif cw_dir.is_dir():
+              print("  contents:", sorted(p.name for p in cw_dir.iterdir()), flush=True)
           PY
 
           rm -rf "$BUILD_ROOT/.repo" /tmp/manifest_resolved.xml
@@ -313,6 +332,9 @@ jobs:
               rsync -a "$TARGET_DIR/" "$OUT_DIR/host/"
             fi
           fi
+
+          echo "Clearing stale module path cache so soong_ui rescans the current source tree..."
+          rm -rf "$OUT_DIR/.module_paths"
 
           rm -rf /tmp/ckpt /tmp/ckpt_parts.txt
           df -h / /mnt || true
@@ -530,6 +552,12 @@ jobs:
             set -eo pipefail
             source build/envsetup.sh
             lunch "lineage_${DEVICE}-userdebug"
+
+            echo "=== Pre-mka check: external/chromium-webview ==="
+            ls -la external/chromium-webview 2>&1 || true
+            if [ -L external/chromium-webview/Android.mk ] && [ ! -e external/chromium-webview/Android.mk ]; then
+              echo "ERROR: dangling symlink -> $(readlink external/chromium-webview/Android.mk)"
+            fi
 
             echo "=== Running mka -j2 nothing with 12G swapfile ==="
             mka -j2 nothing
