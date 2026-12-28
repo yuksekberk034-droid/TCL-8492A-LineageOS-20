@@ -75,13 +75,6 @@ jobs:
             rm -rf "${OUT_DIR:?}"/*
           fi
 
-          if [ -d /mnt ] && sudo mkdir -p /mnt/out_ext/host 2>/dev/null; then
-            sudo chown -R "$(id -u):$(id -g)" /mnt/out_ext
-            if [ ! -e "$OUT_DIR/host" ]; then
-              ln -s /mnt/out_ext/host "$OUT_DIR/host"
-            fi
-          fi
-
           echo "=== Disk after cleanup ==="
           df -h / /mnt || true
 
@@ -188,9 +181,6 @@ jobs:
           fi
 
           mkdir -p /tmp/ckpt "$OUT_DIR"
-          if [ -d /mnt/out_ext/host ] && [ ! -e "$OUT_DIR/host" ]; then
-            ln -s /mnt/out_ext/host "$OUT_DIR/host"
-          fi
 
           echo "Backdating source tree mtimes to avoid Ninja rebuilds..."
           find "$BUILD_ROOT" -not -path '*/.repo/*' -exec touch -h -t 202001010000 {} + 2>/dev/null || true
@@ -236,6 +226,41 @@ jobs:
         run: |
           set -eo pipefail
           cd "$BUILD_ROOT"
+
+          echo "=== Mount & host dir check ==="
+          findmnt / /mnt "$OUT_DIR/host" || mount | grep -E ' (/|/mnt|out/host) ' || true
+          ls -ld "$OUT_DIR" "$OUT_DIR/host" /mnt/out_ext/host 2>/dev/null || true
+
+          # Replace symlink with a real dir (bind-mounted to /mnt if writable)
+          if [ -L "$OUT_DIR/host" ]; then
+            rm -f "$OUT_DIR/host"
+          fi
+
+          if [ -d /mnt ] && sudo mkdir -p /mnt/out_ext/host 2>/dev/null; then
+            sudo chown -R "$(id -u):$(id -g)" /mnt/out_ext
+            if touch /mnt/out_ext/host/.wtest 2>/dev/null; then
+              rm -f /mnt/out_ext/host/.wtest
+              if [ -d "$OUT_DIR/host" ] && ! mountpoint -q "$OUT_DIR/host"; then
+                rsync -a "$OUT_DIR/host/" /mnt/out_ext/host/
+                rm -rf "$OUT_DIR/host"
+              fi
+              mkdir -p "$OUT_DIR/host"
+              if ! mountpoint -q "$OUT_DIR/host"; then
+                sudo mount --bind /mnt/out_ext/host "$OUT_DIR/host"
+              fi
+              echo "Bind-mounted /mnt/out_ext/host -> $OUT_DIR/host"
+            else
+              echo "WARN: /mnt/out_ext/host is read-only; using $OUT_DIR/host on /"
+              mkdir -p "$OUT_DIR/host"
+            fi
+          else
+            echo "WARN: /mnt unavailable or read-only; using $OUT_DIR/host on /"
+            mkdir -p "$OUT_DIR/host"
+          fi
+
+          touch "$OUT_DIR/host/.wtest" && rm -f "$OUT_DIR/host/.wtest"
+
+
 
           # Resolve shorthand targets
           case "$TARGET" in
