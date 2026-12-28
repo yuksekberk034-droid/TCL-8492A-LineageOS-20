@@ -337,10 +337,6 @@ jobs:
             export CHECKPOINT_TAG STORAGE_REPO GH_TOKEN
             rm -rf /tmp/ckpt_upload && mkdir -p /tmp/ckpt_upload
             TAR_PATHS=("$OUT_DIR")
-            if [ -L "$OUT_DIR/host" ] && [ -d /mnt/out_ext/host ]; then
-              TAR_PATHS+=(/mnt/out_ext/host)
-            fi
-
             tar --exclude='*/symbols/*' --exclude='*.log' -cPf - "${TAR_PATHS[@]}" \
               | zstd -3 -T0 \
               | split -b 1900M -d -a 3 \
