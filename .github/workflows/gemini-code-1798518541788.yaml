@@ -71,7 +71,7 @@ jobs:
     env:
       STORAGE_REPO: ${{ secrets.STORAGE_REPO || github.repository }}
       GH_TOKEN: ${{ secrets.STORAGE_TOKEN || secrets.GITHUB_TOKEN }}
-      CHECKPOINT_TAG: "build-checkpoint-crdroid-${{ env.MANIFEST_BRANCH }}"
+      CHECKPOINT_TAG: "build-checkpoint-crdroid-13"
 
     steps:
       - name: Free Runner Disk Space & Configure Out Directories
