@@ -1,0 +1,1547 @@
+name: Build CrDroid
+
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: "Lunch product name (matches lineage_<product>.mk)"
+        required: true
+        default: "8492A"
+        type: string
+      device:
+        description: "Device codename / PRODUCT_DEVICE (matches device/tcl/<device>)"
+        required: true
+        default: "Freyr_10_1_WiFi"
+        type: string
+      build_type:
+        description: "Build variant"
+        required: true
+        default: "userdebug"
+        type: choice
+        options:
+          - userdebug
+          - eng
+          - user
+      target:
+        description: "Make target (space-separated; reuse vendor_a.img & lineage_boot_a.img to save disk/time)"
+        required: true
+        default: "systemimage productimage"
+        type: string
+      enable_build_limit:
+        description: "Enable 4h55m build cutoff & checkpoint upload (off = run up to GitHub 6h max)"
+        required: true
+        default: false
+        type: boolean
+      resume_from_checkpoint:
+        description: "Resume from a previous timeout checkpoint GitHub Release"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  MANIFEST_URL: "https://github.com/crdroidandroid/android.git"
+  MANIFEST_BRANCH: "13.0" # 13.0 = crDroid 9 (Android 13), 14.0 = crDroid 10 (Android 14)
+  OUT_DIR: "/home/runner/out"
+  USE_CCACHE: "0"
+  WITH_TIDY: "false"
+  ALLOW_LOCAL_TIDY_TRUE: "false"
+  SKIP_ABI_CHECKS: "true"
+  SKIP_SOONG_TESTS: "true"
+  DISABLE_LTO: "true"
+  WITH_DEXPREOPT: "true"
+  WITH_DEXPREOPT_BOOT_IMG_AND_SYSTEM_SERVER_ONLY: "true"
+  DONT_DEXPREOPT_PREBUILTS: "true"
+  WITH_DEXPREOPT_DEBUG_INFO: "false"
+  PRODUCT_MINIMIZE_JAVA_DEBUG_INFO: "true"
+  ART_BUILD_TARGET_DEBUG: "false"
+  ART_BUILD_HOST_DEBUG: "false"
+  GOGC: "40"
+  GOMEMLIMIT: "4GiB"
+  _JAVA_OPTIONS: "-Xmx2048m"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    env:
+      STORAGE_REPO: ${{ secrets.STORAGE_REPO || github.repository }}
+      GH_TOKEN: ${{ secrets.STORAGE_TOKEN || secrets.GITHUB_TOKEN }}
+      CHECKPOINT_TAG: "build-checkpoint-crdroid-${{ env.MANIFEST_BRANCH }}"
+
+    steps:
+      - name: Free Runner Disk Space & Configure Out Directories
+        run: |
+          set -e
+          sudo systemctl stop systemd-oomd docker docker.socket containerd snapd mysql postgresql mongod 2>/dev/null || true
+
+          for pid in $(pgrep -f "Runner\."); do
+            echo -1000 | sudo tee "/proc/$pid/oom_score_adj" >/dev/null || true
+          done
+
+          sudo swapoff -a || true
+          sudo losetup -D || true
+          sudo rm -f /swapfile /mnt/swapfile
+          sudo sysctl -w vm.swappiness=40
+
+          echo "=== Disk BEFORE runner cleanup ==="
+          df -h / /mnt
+
+          sudo rm -rf \
+            /var/lib/docker \
+            /var/lib/snapd \
+            /var/cache/snapd \
+            /var/lib/postgresql \
+            /var/lib/mysql \
+            /var/lib/mongodb \
+            /usr/lib/postgresql \
+            /usr/share/mysql \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /usr/lib/google-cloud-sdk \
+            /usr/lib/mono \
+            /usr/lib/jvm/* \
+            /usr/lib/firefox \
+            /usr/lib/R \
+            /usr/share/R \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /opt/az \
+            /opt/microsoft \
+            /opt/google \
+            /opt/pipx \
+            /opt/actionarchivecache \
+            /usr/share/miniconda \
+            /usr/share/swift \
+            /usr/share/rustup \
+            /usr/share/gradle* \
+            /usr/share/maven* \
+            /usr/share/ant* \
+            /usr/share/sbt* \
+            /usr/share/kotlinc* \
+            /usr/share/php \
+            /usr/local/cargo \
+            /usr/local/.ghcup \
+            /usr/local/graalvm* \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/local/share/edge_driver \
+            /usr/local/share/chromedriver* \
+            /usr/local/share/geckodriver* \
+            /usr/local/share/phantomjs* \
+            /usr/local/share/powershell \
+            /usr/local/share/vcpkg \
+            /usr/local/lib/node_modules \
+            /usr/local/lib/heroku \
+            /usr/local/aws-cli \
+            /usr/local/aws-sam-cli \
+            /usr/local/julia* \
+            /usr/share/doc/* \
+            /usr/share/man/* \
+            /usr/share/locale/* \
+            /usr/share/icons/* \
+            /usr/share/themes/* \
+            /usr/share/sounds/* \
+            /home/runner/.cache/* \
+            /root/.cache/*
+
+          mkdir -p /home/runner/out/soong/.intermediates \
+            /home/runner/out/target/common \
+            "/home/runner/out/target/product/${{ inputs.device }}/symbols"
+
+          ROOT_DEV=$(df -P / | awk 'NR==2 {print $1}')
+          MNT_DEV=$(df -P /mnt | awk 'NR==2 {print $1}')
+          if [ "$ROOT_DEV" != "$MNT_DEV" ]; then
+            echo "Detected separate /mnt volume ($MNT_DEV vs $ROOT_DEV); placing out/host and out/target/common on /mnt"
+            sudo mkdir -p /mnt/out_ext/host /mnt/out_ext/common /mnt/prebuilts_ext
+            sudo chown -R "$USER:$USER" /mnt/out_ext /mnt/prebuilts_ext
+            rm -rf /home/runner/out/target/common
+            ln -sfn /mnt/out_ext/host /home/runner/out/host
+            ln -sfn /mnt/out_ext/common /home/runner/out/target/common
+          else
+            echo "Single root filesystem detected ($ROOT_DEV); keeping out directories directly on /home/runner/out"
+            mkdir -p /home/runner/out/host
+          fi
+
+          echo "=== Disk AFTER runner cleanup ==="
+          df -h / /mnt
+          free -h
+
+      - name: Install Minimal Build Dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf lib32ncurses-dev lib32readline-dev lib32z1-dev \
+            liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzop openssh-client pngcrush rsync schedtool \
+            squashfs-tools unzip xsltproc zip zlib1g-dev python-is-python3 zstd
+
+          if ! command -v gh >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gh
+          fi
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/* /var/log/* /home/runner/.cache/*
+
+          if [ ! -e /usr/lib/x86_64-linux-gnu/libncurses.so.5 ] && [ -e /usr/lib/x86_64-linux-gnu/libncurses.so.6 ]; then
+            sudo ln -s /usr/lib/x86_64-linux-gnu/libncurses.so.6 /usr/lib/x86_64-linux-gnu/libncurses.so.5
+            sudo ln -s /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5
+          fi
+
+          mkdir -p ~/.bin
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o ~/.bin/repo
+          chmod a+x ~/.bin/repo
+          echo "$HOME/.bin" >> "$GITHUB_PATH"
+
+      - name: Low-Disk Batched crDroid Sync & Prebuilt Trimming
+        run: |
+          set -e
+          mkdir -p ~/android
+          cd ~/android
+
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+          git config --global color.ui false
+          git config --global gc.auto 0
+          git config --global core.autocrlf false
+          git config --global lfs.dialtimeout 60
+          git lfs install --force >/dev/null 2>&1 || true
+
+          repo init -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH" --depth=1 --git-lfs --no-clone-bundle -g default,-mips,-darwin,-notdefault
+          repo manifest -o /tmp/build-manifest-snapshot.xml
+
+          # Clone device & vendor trees first so VNDK / Clang references are known before heavy prebuilts sync
+          mkdir -p device/tcl vendor/tcl
+          git clone --depth=1 https://github.com/yuksekberk034-droid/LineageOS-workplace-EXPERIMENTAL.git "device/tcl/${{ inputs.device }}"
+          git clone --depth=1 https://github.com/yuksekberk034-droid/TCL-8492A-Vendor-tree.git "vendor/tcl/${{ inputs.device }}"
+          rm -rf "device/tcl/${{ inputs.device }}/.git" "vendor/tcl/${{ inputs.device }}/.git"
+
+          VNDK_REFS=$(grep -rhoE --include='*.mk' --include='*.bp' --include='*.prop' --include='*.xml' 'v(28|29|30|31|32)' device/tcl vendor/tcl 2>/dev/null | sort -u || true)
+          export VNDK_REFS
+          echo "Referenced legacy VNDK versions in device/vendor: ${VNDK_REFS:-none}"
+
+          # Sync projects in small batches grouped by repository name, purging .repo/project-objects,
+          # .repo/projects, .git, LFS caches, and unneeded host/test payloads after every single batch.
+          # Heavy repos are isolated LAST in single-repo batches when maximum free disk is available.
+          python3 - <<'PYEOF'
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import time
+          import xml.etree.ElementTree as ET
+          from collections import defaultdict
+
+          ANDROID_ROOT = os.getcwd()
+
+          RM_DIRS = [
+              "prebuilts/gcc/linux-x86/x86",
+              "prebuilts/gcc/linux-x86/mips",
+              "prebuilts/android-emulator",
+              "prebuilts/qemu-kernel",
+              "prebuilts/fuchsia_sdk",
+          ]
+
+          TRUNC_DIRS = {
+              "cts",
+              "external/autotest",
+              "external/deqp",
+              "external/icu/icu4c/source/test",
+              "external/ltp",
+              "external/skqp",
+              "external/wpt",
+              "external/wycheproof",
+              "frameworks/base/docs",
+              "prebuilts/abi-dumps",
+              "prebuilts/sdk/sources",
+              "test/vts",
+              "test/mts",
+              "test/suite_harness",
+              "test/mlts",
+              "test/catbox",
+              "test/app_compat",
+              "platform_testing",
+              "compatibility",
+              "tools/tradefederation",
+              "sdk",
+              "pdk",
+              "developers",
+              "external/chromium-webview/prebuilt/x86",
+              "external/chromium-webview/prebuilt/x86_64",
+          }
+
+          vndk_refs = set(os.environ.get("VNDK_REFS", "").split())
+          for v in ("v28", "v29", "v30", "v31", "v32"):
+              if v not in vndk_refs:
+                  TRUNC_DIRS.add(f"prebuilts/vndk/{v}")
+
+          KEEP_EXTS = (
+              ".bp", ".mk", ".txt", ".xml", ".json", ".go", ".py", ".sh",
+              ".rc", ".te", ".cil", ".proto", ".java", ".kt", ".c", ".cpp",
+              ".h", ".bzl", ".bazel", ".star", ".map", ".conf", ".cfg",
+              ".ini", ".prop", ".aidl", ".hal", ".hidl", ".sysprop",
+          )
+
+          HEAVY_PREFIXES = (
+              "prebuilts/clang",
+              "prebuilts/rust",
+              "prebuilts/jdk",
+              "prebuilts/sdk",
+              "prebuilts/ndk",
+              "prebuilts/build-tools",
+              "prebuilts/go",
+              "external/chromium-webview",
+              "cts",
+              "external/deqp",
+              "prebuilts/abi-dumps",
+          )
+
+          def free_gb(path="/"):
+              st = os.statvfs(path)
+              return (st.f_bavail * st.f_frsize) / (1024 ** 3)
+
+          def ensure_webview_lfs(rel_path):
+              if rel_path != "external/chromium-webview":
+                  return
+              for arch in ("arm", "arm64"):
+                  apk = os.path.join(ANDROID_ROOT, rel_path, "prebuilt", arch, "webview.apk")
+                  if not os.path.isfile(apk):
+                      continue
+                  try:
+                      if os.path.getsize(apk) < 1024:
+                          with open(apk, "rb") as f:
+                              head = f.read(64)
+                          if b"git-lfs.github.com/spec/v1" in head:
+                              print(f"Materializing Git LFS pointer for {apk}...")
+                              subprocess.run(["git", "-C", os.path.join(ANDROID_ROOT, rel_path), "lfs", "pull"], check=False)
+                              break
+                  except OSError:
+                      pass
+
+          def truncate_tree(rel_dir, min_bytes=32768):
+              full = os.path.join(ANDROID_ROOT, rel_dir)
+              if not os.path.isdir(full):
+                  return 0
+              saved = 0
+              for dirpath, _, filenames in os.walk(full, followlinks=False):
+                  for fn in filenames:
+                      if fn.endswith(KEEP_EXTS):
+                          continue
+                      fp = os.path.join(dirpath, fn)
+                      if os.path.islink(fp):
+                          continue
+                      try:
+                          sz = os.path.getsize(fp)
+                          if sz > min_bytes:
+                              with open(fp, "r+b") as f:
+                                  f.truncate(0)
+                              saved += sz
+                      except OSError:
+                          pass
+              return saved
+
+          def prune_non_linux_subdirs(rel_path):
+              if not rel_path.startswith("prebuilts/"):
+                  return
+              full = os.path.join(ANDROID_ROOT, rel_path)
+              if not os.path.isdir(full):
+                  return
+              prune_names = {"darwin-x86", "darwin-x86_64", "windows-x86", "windows-x86_64"}
+              for dirpath, dirnames, _ in os.walk(full, topdown=True, followlinks=False):
+                  rel = os.path.relpath(dirpath, ANDROID_ROOT)
+                  if rel.count("/") > 3:
+                      dirnames[:] = []
+                      continue
+                  for d in list(dirnames):
+                      if d in prune_names:
+                          shutil.rmtree(os.path.join(dirpath, d), ignore_errors=True)
+                          dirnames.remove(d)
+
+          def cleanup_after_batch(entries):
+              names = {name for _, name in entries}
+              for path, _ in entries:
+                  # Ensure arm/arm64 WebView APKs are real binaries before dropping .git
+                  ensure_webview_lfs(path)
+
+                  # Wipe per-project .git & LFS cache
+                  git_dir = os.path.join(ANDROID_ROOT, path, ".git")
+                  if os.path.islink(git_dir) or os.path.isfile(git_dir):
+                      try:
+                          os.unlink(git_dir)
+                      except OSError:
+                          pass
+                  elif os.path.isdir(git_dir):
+                      shutil.rmtree(git_dir, ignore_errors=True)
+
+                  proj_git = os.path.join(ANDROID_ROOT, ".repo", "projects", path + ".git")
+                  shutil.rmtree(proj_git, ignore_errors=True)
+
+                  # Remove non-linux prebuilt dirs immediately
+                  prune_non_linux_subdirs(path)
+                  for rm_rel in RM_DIRS:
+                      if path == rm_rel or path.startswith(rm_rel + "/") or rm_rel.startswith(path + "/"):
+                          target = os.path.join(ANDROID_ROOT, rm_rel)
+                          if os.path.isdir(target):
+                              shutil.rmtree(target, ignore_errors=True)
+
+                  # Truncate test/ABI/unused-VNDK/x86-webview bloat immediately (preserves symlinks & metadata)
+                  for td in TRUNC_DIRS:
+                      min_b = 1048576 if "chromium-webview/prebuilt/x86" in td else 32768
+                      if path == td or path.startswith(td + "/"):
+                          truncate_tree(path, min_b)
+                          break
+                      elif td.startswith(path + "/"):
+                          truncate_tree(td, min_b)
+
+              for name in names:
+                  obj_git = os.path.join(ANDROID_ROOT, ".repo", "project-objects", name + ".git")
+                  shutil.rmtree(obj_git, ignore_errors=True)
+
+          def load_projects():
+              # Try repo list --all first (exact active manifest after -g filtering)
+              res = subprocess.run(
+                  ["repo", "list", "--all"],
+                  capture_output=True, text=True
+              )
+              projects = []
+              if res.returncode == 0:
+                  for line in res.stdout.splitlines():
+                      if " : " in line:
+                          p, n = line.split(" : ", 1)
+                          p, n = p.strip(), n.strip()
+                          if p and n:
+                              projects.append((p, n))
+              if len(projects) >= 200:
+                  print(f"Loaded {len(projects)} active projects via 'repo list --all'")
+                  return projects
+
+              # Fallback: parse resolved manifest XML directly
+              tree = ET.parse("/tmp/build-manifest-snapshot.xml")
+              root = tree.getroot()
+              seen = set()
+              for elem in root.findall("project"):
+                  groups = {g.strip() for g in elem.attrib.get("groups", "").split(",") if g.strip()}
+                  if "notdefault" in groups or "mips" in groups:
+                      continue
+                  if "darwin" in groups and "linux" not in groups:
+                      continue
+                  name = elem.attrib["name"]
+                  path = elem.attrib.get("path", name)
+                  if path not in seen:
+                      seen.add(path)
+                      projects.append((path, name))
+              print(f"Loaded {len(projects)} projects via manifest XML fallback")
+              return projects
+
+          def sync_batch(paths, jobs=4):
+              cmd = [
+                  "repo", "sync", "-c",
+                  "--no-clone-bundle", "--no-tags",
+                  "--optimized-fetch", "--force-sync",
+                  f"-j{jobs}",
+              ] + paths
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+          projects = load_projects()
+          if not projects:
+              print("ERROR: No projects found in manifest!", file=sys.stderr)
+              sys.exit(1)
+
+          # Group by repo name so shared projects stay in the same batch before object-store cleanup
+          by_name = defaultdict(list)
+          for p, n in projects:
+              by_name[n].append((p, n))
+
+          normal_groups = []
+          heavy_groups = []
+          for n, entries in by_name.items():
+              if any(p.startswith(HEAVY_PREFIXES) for p, _ in entries):
+                  heavy_groups.append(entries)
+              else:
+                  normal_groups.append(entries)
+
+          # Sort normal batches alphabetically; push largest heavy repos (esp. Clang) to the very end
+          normal_groups.sort(key=lambda es: es[0][0])
+          heavy_groups.sort(key=lambda es: (1 if es[0][0].startswith("prebuilts/clang") else 0, es[0][0]))
+
+          batches = []
+          cur = []
+          for entries in normal_groups:
+              if cur and len(cur) + len(entries) > 15:
+                  batches.append(cur)
+                  cur = []
+              cur.extend(entries)
+          if cur:
+              batches.append(cur)
+
+          for entries in heavy_groups:
+              batches.append(entries)
+
+          total_batches = len(batches)
+          print(f"Sync plan: {total_batches} batches ({len(projects)} projects; {len(heavy_groups)} isolated heavy repos)")
+          print(f"Initial free disk on /: {free_gb('/'):.1f} GiB")
+
+          for idx, batch in enumerate(batches, 1):
+              paths = [p for p, _ in batch]
+              is_heavy = idx > (total_batches - len(heavy_groups))
+              tag = "HEAVY" if is_heavy else "BATCH"
+              res = sync_batch(paths, jobs=2 if is_heavy else 4)
+
+              if res.returncode != 0:
+                  print(f"[{idx}/{total_batches}] {tag} returned {res.returncode}; retrying per-project...")
+                  kept = []
+                  for p, n in batch:
+                      r1 = sync_batch([p], jobs=2)
+                      if r1.returncode != 0:
+                          msg = (r1.stderr or "") + "\n" + (r1.stdout or "")
+                          low = msg.lower()
+                          if ("error: project" in low and "not found" in low) or "does not match" in low:
+                              print(f"  Skipping excluded manifest project: {p}")
+                              continue
+                          print(f"  Retrying {p} once after 5s...")
+                          time.sleep(5)
+                          r2 = sync_batch([p], jobs=1)
+                          if r2.returncode != 0:
+                              print(f"ERROR syncing {p}:\n{r2.stdout}\n{r2.stderr}", file=sys.stderr)
+                              print(f"Free disk on /: {free_gb('/'):.1f} GiB", file=sys.stderr)
+                              sys.exit(1)
+                      kept.append((p, n))
+                  batch = kept
+
+              cleanup_after_batch(batch)
+              if is_heavy or idx == 1 or idx % 5 == 0 or idx == total_batches:
+                  label = paths[0] if len(paths) == 1 else f"{len(paths)} projects ({paths[0]} ...)"
+                  print(f"[{idx}/{total_batches}] {tag} OK: {label} | Free /: {free_gb('/'):.1f} GiB")
+          PYEOF
+
+          echo "=== chromium-webview right after batched sync ==="
+          ls -la external/chromium-webview || true
+          ls -la external/chromium-webview/prebuilt || true
+          readlink -f external/chromium-webview/Android.mk || true
+          find external/chromium-webview -maxdepth 3 -xtype l -ls || true
+
+          # Remove leftover .repo metadata & any straggler .git dirs
+          rm -rf .repo
+          find . -name ".git" -prune -exec rm -rf {} +
+
+          # Truncate large binaries inside unreferenced Clang toolchains (never follow symlinks)
+          REFERENCED_CLANGS=$(grep -rhoE --include='*.mk' --include='*.bp' --include='*.go' --include='*.bzl' 'clang-[0-9a-zA-Z_-]+' build/ device/ vendor/ kernel/ hardware/ 2>/dev/null | sort -u || true)
+          echo "Referenced Clang versions: $(echo $REFERENCED_CLANGS)"
+          for cdir in prebuilts/clang/host/linux-x86/clang-*; do
+            [ -L "$cdir" ] && continue
+            [ -d "$cdir" ] || continue
+            cname=$(basename "$cdir")
+            case "$cname" in
+              clang-r450784*|clang-3289846*|clang-stable) continue ;;
+            esac
+            if ! printf '%s\n' "$REFERENCED_CLANGS" | grep -qxF "$cname"; then
+              echo "Truncating unreferenced Clang binaries: $cdir"
+              find "$cdir" -type f -size +1M -exec truncate -s 0 {} + 2>/dev/null || true
+            fi
+          done
+
+          # Stub .repo/manifest.xml and repo command for build scripts that query manifest
+          mkdir -p .repo/manifests .repo/repo
+          cp /tmp/build-manifest-snapshot.xml .repo/manifest.xml
+          printf '#!/usr/bin/env python3\nimport sys\nif "manifest" in sys.argv[1:]:\n    sys.stdout.write(open("/tmp/build-manifest-snapshot.xml").read())\n' > .repo/repo/repo
+          chmod +x .repo/repo/repo
+
+          # Only offload static prebuilts to /mnt if /mnt is a genuinely separate filesystem
+          ROOT_DEV=$(df -P / | awk 'NR==2 {print $1}')
+          MNT_DEV=$(df -P /mnt | awk 'NR==2 {print $1}')
+          if [ "$ROOT_DEV" != "$MNT_DEV" ]; then
+            for d in \
+              prebuilts/build-tools \
+              prebuilts/misc \
+              prebuilts/rust/linux-x86 \
+              prebuilts/go/linux-x86 \
+              prebuilts/jdk/jdk11 \
+              prebuilts/jdk/jdk17 \
+              prebuilts/clang-tools \
+              prebuilts/r8 \
+              prebuilts/tools \
+              prebuilts/gradle-plugin \
+              prebuilts/maven_repo \
+              prebuilts/sdk/current \
+              external/chromium-webview/prebuilt/arm \
+              external/chromium-webview/prebuilt/arm64; do
+              if [ -d "$HOME/android/$d" ]; then
+                DIR_KB=$(du -sk "$HOME/android/$d" | awk '{print $1}')
+                MNT_FREE_KB=$(df -Pk /mnt | awk 'NR==2 {print $4}')
+                if [ $((MNT_FREE_KB - DIR_KB)) -gt 12582912 ]; then
+                  mkdir -p "/mnt/prebuilts_ext/$(dirname "$d")"
+                  mv "$HOME/android/$d" "/mnt/prebuilts_ext/$d"
+                  mkdir -p "$HOME/android/$d"
+                  sudo mount --bind "/mnt/prebuilts_ext/$d" "$HOME/android/$d"
+                fi
+              fi
+            done
+          fi
+
+          echo "=== Disk AFTER batched sync & full cleanup ==="
+          df -h / /mnt
+          du -sh ~/android ~/android/prebuilts ~/android/external 2>/dev/null || true
+          free -h
+
+      - name: Restore Build Checkpoint from GitHub Release
+        if: inputs.resume_from_checkpoint
+        run: |
+          set -e
+          mkdir -p /tmp/ckpt
+
+          find ~/android -exec touch -h -t 202001010000 {} +
+
+          gh release download "$CHECKPOINT_TAG" \
+            --repo "$STORAGE_REPO" \
+            --dir /tmp/ckpt \
+            --pattern 'out_checkpoint.tar.zst.part_*'
+          cat /tmp/ckpt/out_checkpoint.tar.zst.part_* | zstd -d -T0 | tar -xPf - --overwrite --exclude='*/symbols/*'
+          rm -rf /tmp/ckpt
+
+          ROOT_DEV=$(df -P / | awk 'NR==2 {print $1}')
+          MNT_DEV=$(df -P /mnt | awk 'NR==2 {print $1}')
+          rm -rf "/home/runner/out/target/product/${{ inputs.device }}/symbols" /home/runner/out/soong/.temp/*
+          mkdir -p "/home/runner/out/target/product/${{ inputs.device }}/symbols"
+          if [ "$ROOT_DEV" != "$MNT_DEV" ]; then
+            sudo mkdir -p /mnt/out_ext/host /mnt/out_ext/common
+            sudo chown -R "$USER:$USER" /mnt/out_ext
+            rm -rf /mnt/out_ext/symbols
+            ln -sfn /mnt/out_ext/host /home/runner/out/host
+            ln -sfn /mnt/out_ext/common /home/runner/out/target/common
+          fi
+
+          df -h / /mnt
+          free -h
+
+      - name: Patch ContactsProvider SQLiteTokenizer (Fix 97% Build Error)
+        run: |
+          set -e
+          cd ~/android
+          SRC="packages/providers/ContactsProvider/src/com/android/providers/contacts/util/SelectionBuilder.java"
+          if [ ! -f "$SRC" ]; then
+            echo "WARN: $SRC not found — skipping patch"
+            exit 0
+          fi
+
+          echo "=== Checking SQLiteTokenizer.OPTION_CHECK_BRACKETS ==="
+          grep -rn "OPTION_CHECK_BRACKETS" packages/providers/ContactsProvider frameworks/base/core/java 2>/dev/null || true
+
+          python3 - <<'PYEOF'
+          import re
+          from pathlib import Path
+
+          root = Path(".")
+          def_pattern = re.compile(r"\bOPTION_CHECK_BRACKETS\s*=")
+          found_def = False
+          for base in (root / "frameworks/base/core/java", root / "packages/providers/ContactsProvider"):
+              if not base.is_dir():
+                  continue
+              for f in base.rglob("SQLiteTokenizer.java"):
+                  text = f.read_text(encoding="utf-8", errors="replace")
+                  if def_pattern.search(text):
+                      print(f"Found OPTION_CHECK_BRACKETS definition in {f}; skipping patch.")
+                      found_def = True
+
+          if not found_def:
+              cp_src = root / "packages/providers/ContactsProvider/src"
+              if not cp_src.is_dir():
+                  print("WARN: ContactsProvider/src not found; skipping patch.")
+              else:
+                  target = "SQLiteTokenizer.OPTION_CHECK_BRACKETS"
+                  patched_files = []
+                  for f in sorted(cp_src.rglob("*.java")):
+                      text = f.read_text(encoding="utf-8", errors="surrogateescape")
+                      if target in text:
+                          f.write_text(text.replace(target, "0"), encoding="utf-8", errors="surrogateescape")
+                          patched_files.append(f)
+                  if patched_files:
+                      print("Patched files:")
+                      for pf in patched_files:
+                          print(f"  - {pf}")
+                  else:
+                      print("No SQLiteTokenizer.OPTION_CHECK_BRACKETS references found in ContactsProvider/src.")
+          PYEOF
+
+          echo "=== SelectionBuilder.java after patch ==="
+          grep -n "SQLiteTokenizer\.tokenize" "$SRC" || true
+          echo "=== Any remaining OPTION_CHECK_BRACKETS in ContactsProvider/src ==="
+          grep -rn "OPTION_CHECK_BRACKETS" packages/providers/ContactsProvider/src 2>/dev/null || echo "None"
+
+      - name: Patch MmsService IMms.Stub (Fix 98% Build Error)
+        run: |
+          set -e
+          cd ~/android
+
+          echo "=== Manifest entries for frameworks/base, ContactsProvider, Mms ==="
+          grep -E 'frameworks/base|ContactsProvider|packages/services/Mms' /tmp/build-manifest-snapshot.xml || true
+
+          MMS_JAVA="packages/services/Mms/src/com/android/mms/service/MmsService.java"
+          IMMS_AIDL="frameworks/base/telephony/java/com/android/internal/telephony/IMms.aidl"
+          if [ ! -f "$IMMS_AIDL" ]; then
+            IMMS_AIDL=$(find frameworks/base -name 'IMms.aidl' -print -quit 2>/dev/null || true)
+          fi
+
+          if [ ! -f "$MMS_JAVA" ] || [ -z "$IMMS_AIDL" ] || [ ! -f "$IMMS_AIDL" ]; then
+            echo "WARN: Missing $MMS_JAVA or IMms.aidl ($IMMS_AIDL) — skipping patch"
+            exit 0
+          fi
+
+          echo "Using IMms.aidl: $IMMS_AIDL"
+          cp "$MMS_JAVA" /tmp/MmsService.java.bak
+
+          python3 - "$IMMS_AIDL" "$MMS_JAVA" <<'PYEOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          aidl_path = Path(sys.argv[1])
+          java_path = Path(sys.argv[2])
+
+          def strip_comments(text):
+              pattern = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+              def repl(m):
+                  s = m.group(0)
+                  if s.startswith(("//", "/*")):
+                      return re.sub(r"[^\n]", " ", s)
+                  return s
+              return pattern.sub(repl, text)
+
+          def skip_annotations_and_ws(text, pos):
+              n = len(text)
+              while pos < n:
+                  while pos < n and text[pos].isspace():
+                      pos += 1
+                  if pos < n and text[pos] == '@':
+                      pos += 1
+                      while pos < n and (text[pos].isalnum() or text[pos] in '._$'):
+                          pos += 1
+                      while pos < n and text[pos].isspace():
+                          pos += 1
+                      if pos < n and text[pos] == '(':
+                          depth = 1
+                          pos += 1
+                          while pos < n and depth > 0:
+                              if text[pos] == '(': depth += 1
+                              elif text[pos] == ')': depth -= 1
+                              elif text[pos] in ('"', "'"):
+                                  q = text[pos]
+                                  pos += 1
+                                  while pos < n and text[pos] != q:
+                                      if text[pos] == '\\':
+                                          pos += 1
+                                      pos += 1
+                              pos += 1
+                  else:
+                      break
+              return pos
+
+          def split_top_level_commas(s):
+              parts, cur = [], []
+              ang = par = brk = 0
+              for ch in s:
+                  if ch == '<': ang += 1
+                  elif ch == '>': ang = max(0, ang - 1)
+                  elif ch == '(': par += 1
+                  elif ch == ')': par = max(0, par - 1)
+                  elif ch == '[': brk += 1
+                  elif ch == ']': brk = max(0, brk - 1)
+                  if ch == ',' and ang == par == brk == 0:
+                      p = ''.join(cur).strip()
+                      if p:
+                          parts.append(p)
+                      cur = []
+                  else:
+                      cur.append(ch)
+              tail = ''.join(cur).strip()
+              if tail:
+                  parts.append(tail)
+              return parts
+
+          def strip_param_annotations(p):
+              out = []
+              i, n = 0, len(p)
+              while i < n:
+                  if p[i] == '@':
+                      i += 1
+                      while i < n and (p[i].isalnum() or p[i] in '._$'):
+                          i += 1
+                      while i < n and p[i].isspace():
+                          i += 1
+                      if i < n and p[i] == '(':
+                          depth = 1
+                          i += 1
+                          while i < n and depth > 0:
+                              if p[i] == '(': depth += 1
+                              elif p[i] == ')': depth -= 1
+                              i += 1
+                      out.append(' ')
+                  else:
+                      out.append(p[i])
+                      i += 1
+              return ' '.join(''.join(out).split())
+
+          def resolve_type(t, import_map):
+              return re.sub(
+                  r'(?<![\w.$])([A-Za-z_$][A-Za-z0-9_$]*)(?![\w.$])',
+                  lambda m: import_map.get(m.group(0), m.group(0)),
+                  t,
+              )
+
+          def parse_param(raw, aidl_mode=False, import_map=None):
+              s = strip_param_annotations(raw)
+              if aidl_mode:
+                  s = re.sub(r'\b(?:in|out|inout)\b', '', s)
+              s = re.sub(r'\bfinal\b', '', s)
+              s = ' '.join(s.split())
+              if not s:
+                  return None
+              m = re.match(r'^(.+?)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(\[\s*\])*$', s)
+              if not m:
+                  return None
+              ptype = m.group(1).strip()
+              pname = m.group(2).strip()
+              arr = (m.group(3) or '').replace(' ', '')
+              ptype = re.sub(r'\s*\[\s*\]', '[]', ptype) + arr
+              ptype = re.sub(r'\s*([<>,])\s*', r'\1', ptype).replace(',', ', ')
+              fq_type = resolve_type(ptype, import_map or {}) if import_map is not None else ptype
+              return (ptype, fq_type, pname)
+
+          def norm_type(t):
+              t = re.sub(r'\s+', '', t)
+              return re.sub(r'\b(?:[a-z_][a-z0-9_]*\.)+([A-Z][A-Za-z0-9_$]*)', r'\1', t)
+
+          def default_expr(fq_type):
+              nt = norm_type(fq_type)
+              if nt == 'boolean': return 'false'
+              if nt == 'byte': return '(byte) 0'
+              if nt == 'short': return '(short) 0'
+              if nt == 'char': return "'\\0'"
+              if nt == 'int': return '0'
+              if nt == 'long': return '0L'
+              if nt == 'float': return '0.0f'
+              if nt == 'double': return '0.0d'
+              return f'({fq_type}) null'
+
+          def parse_aidl(text):
+              clean = strip_comments(text)
+              import_map = {}
+              for m in re.finditer(r'^\s*import\s+([A-Za-z0-9_.$]+)\s*;', clean, re.MULTILINE):
+                  fq = m.group(1)
+                  if not fq.endswith('.*'):
+                      import_map[fq.rsplit('.', 1)[-1]] = fq
+              im = re.search(r'\binterface\s+IMms\b[^{]*\{', clean)
+              if not im:
+                  raise RuntimeError("Could not find 'interface IMms' in IMms.aidl")
+              start = im.end()
+              depth, pos = 1, start
+              while pos < len(clean) and depth > 0:
+                  if clean[pos] == '{': depth += 1
+                  elif clean[pos] == '}': depth -= 1
+                  pos += 1
+              body = clean[start:pos - 1]
+              methods = {}
+              i = 0
+              while i < len(body):
+                  semi = body.find(';', i)
+                  if semi == -1:
+                      break
+                  stmt = body[i:semi].strip()
+                  i = semi + 1
+                  if not stmt or '=' in stmt:
+                      continue
+                  decl = stmt[skip_annotations_and_ws(stmt, 0):].strip()
+                  decl = re.sub(r'\boneway\b', '', decl).strip()
+                  m = re.match(r'^([A-Za-z0-9_.$<>,\[\]\s]+?)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([\s\S]*)\)\s*$', decl)
+                  if not m:
+                      continue
+                  ret_raw = ' '.join(m.group(1).split())
+                  name = m.group(2)
+                  params_raw = m.group(3).strip()
+                  ret_fq = resolve_type(ret_raw, import_map)
+                  params = []
+                  if params_raw:
+                      for rp in split_top_level_commas(params_raw):
+                          parsed = parse_param(rp, aidl_mode=True, import_map=import_map)
+                          if parsed is None:
+                              raise RuntimeError(f"Failed to parse AIDL param {rp!r} in {name}")
+                          params.append(parsed)
+                  methods.setdefault(name, []).append({
+                      'name': name,
+                      'ret_raw': ret_raw,
+                      'ret_fq': ret_fq,
+                      'params': params,
+                  })
+              return methods
+
+          def find_stub_body(text):
+              clean = strip_comments(text)
+              m = re.search(r'\bnew\s+(?:[A-Za-z0-9_.]+\.)?IMms\.Stub\s*\(\s*\)\s*\{', clean)
+              if not m:
+                  raise RuntimeError("Could not find 'new IMms.Stub() {' in MmsService.java")
+              open_brace = m.end() - 1
+              depth, pos = 1, open_brace + 1
+              while pos < len(clean) and depth > 0:
+                  if clean[pos] == '{': depth += 1
+                  elif clean[pos] == '}': depth -= 1
+                  pos += 1
+              return open_brace, pos - 1, clean
+
+          def parse_java_method_header(start_idx, header_clean, java_text):
+              ws = 0
+              while ws < len(header_clean) and header_clean[ws].isspace():
+                  ws += 1
+              if ws >= len(header_clean):
+                  return None
+              override_spans = []
+              pos, n = ws, len(header_clean)
+              while pos < n:
+                  while pos < n and header_clean[pos].isspace():
+                      pos += 1
+                  if pos < n and header_clean[pos] == '@':
+                      ann_start = pos
+                      pos += 1
+                      id_start = pos
+                      while pos < n and (header_clean[pos].isalnum() or header_clean[pos] in '._$'):
+                          pos += 1
+                      ann_name = header_clean[id_start:pos]
+                      while pos < n and header_clean[pos].isspace():
+                          pos += 1
+                      if pos < n and header_clean[pos] == '(':
+                          pdepth = 1
+                          pos += 1
+                          while pos < n and pdepth > 0:
+                              if header_clean[pos] == '(': pdepth += 1
+                              elif header_clean[pos] == ')': pdepth -= 1
+                              pos += 1
+                      if ann_name == 'Override':
+                          override_spans.append((start_idx + ann_start, start_idx + pos))
+                  else:
+                      break
+              decl = header_clean[pos:].strip()
+              if '(' not in decl:
+                  return None
+              m = re.match(
+                  r'^(?:(?:public|protected|private|static|final|synchronized|native|strictfp|default)\s+)*'
+                  r'([A-Za-z0-9_.$<>,\[\]\s]+?)\s+'
+                  r'([A-Za-z_$][A-Za-z0-9_$]*)\s*'
+                  r'\(([\s\S]*?)\)\s*'
+                  r'(throws\s+([A-Za-z0-9_.,\s]+))?\s*$',
+                  decl,
+              )
+              if not m:
+                  return None
+              ret_raw = ' '.join(m.group(1).split())
+              name = m.group(2)
+              params_raw = m.group(3).strip()
+              throws_raw = (m.group(5) or '').strip()
+              params = []
+              if params_raw:
+                  for rp in split_top_level_commas(params_raw):
+                      parsed = parse_param(rp, aidl_mode=False)
+                      if parsed is None:
+                          return None
+                      params.append(parsed)
+              first_tok = start_idx + ws
+              line_start = java_text.rfind('\n', 0, first_tok) + 1
+              indent = java_text[line_start:first_tok]
+              if not indent.isspace():
+                  indent = '        '
+              return {
+                  'name': name,
+                  'ret_raw': ret_raw,
+                  'params': params,
+                  'throws_remote': 'RemoteException' in throws_raw,
+                  'override_spans': override_spans,
+                  'line_start': line_start,
+                  'indent': indent,
+              }
+
+          def parse_stub_methods(java_text, clean, open_brace, close_brace):
+              methods = []
+              depth = 0
+              pos = stmt_start = open_brace + 1
+              while pos < close_brace:
+                  ch = clean[pos]
+                  if ch == '{':
+                      if depth == 0:
+                          header_clean = clean[stmt_start:pos]
+                          b_depth, p2 = 1, pos + 1
+                          while p2 < close_brace and b_depth > 0:
+                              if clean[p2] == '{': b_depth += 1
+                              elif clean[p2] == '}': b_depth -= 1
+                              p2 += 1
+                          parsed = parse_java_method_header(stmt_start, header_clean, java_text)
+                          if parsed is not None:
+                              methods.append(parsed)
+                          pos = stmt_start = p2
+                          continue
+                      depth += 1
+                  elif ch == '}':
+                      if depth > 0:
+                          depth -= 1
+                  elif ch == ';' and depth == 0:
+                      stmt_start = pos + 1
+                  pos += 1
+              return methods
+
+          def align_args(aidl_params, java_params):
+              m, n = len(aidl_params), len(java_params)
+              dp = [[(0, 0)] * (n + 1) for _ in range(m + 1)]
+              for i in range(m - 1, -1, -1):
+                  at, an = norm_type(aidl_params[i][0]), aidl_params[i][2]
+                  for j in range(n - 1, -1, -1):
+                      jt, jn = norm_type(java_params[j][0]), java_params[j][2]
+                      best = max(dp[i + 1][j], dp[i][j + 1])
+                      if at == jt:
+                          score = (dp[i + 1][j + 1][0] + 1, dp[i + 1][j + 1][1] + (1 if an == jn else 0))
+                          if score > best:
+                              best = score
+                      dp[i][j] = best
+              mapping = {}
+              i = j = 0
+              while i < m and j < n:
+                  at, an = norm_type(aidl_params[i][0]), aidl_params[i][2]
+                  jt, jn = norm_type(java_params[j][0]), java_params[j][2]
+                  if at == jt:
+                      diag = (dp[i + 1][j + 1][0] + 1, dp[i + 1][j + 1][1] + (1 if an == jn else 0))
+                      if diag == dp[i][j]:
+                          mapping[j] = i
+                          i += 1
+                          j += 1
+                          continue
+                  if dp[i + 1][j] >= dp[i][j + 1]:
+                      i += 1
+                  else:
+                      j += 1
+              args = [f'p{mapping[j]}' if j in mapping else default_expr(pt) for j, (pt, _, _) in enumerate(java_params)]
+              return args, len(mapping)
+
+          def make_wrapper(aidl_m, target_java_m, indent):
+              sig_params = ', '.join(f'{fq} p{i}' for i, (_, fq, _) in enumerate(aidl_m['params']))
+              throws_clause = ' throws android.os.RemoteException' if (target_java_m and target_java_m['throws_remote']) else ''
+              ret_fq = aidl_m['ret_fq']
+              is_void = norm_type(ret_fq) == 'void'
+              lines = [
+                  f'{indent}@Override',
+                  f'{indent}public {ret_fq} {aidl_m["name"]}({sig_params}){throws_clause} {{',
+              ]
+              if target_java_m is not None:
+                  args, matched = align_args(aidl_m['params'], target_java_m['params'])
+                  call = f'{aidl_m["name"]}({", ".join(args)})'
+                  if is_void:
+                      lines.append(f'{indent}    {call};')
+                  elif norm_type(ret_fq) == norm_type(target_java_m['ret_raw']):
+                      lines.append(f'{indent}    return {call};')
+                  else:
+                      lines.append(f'{indent}    {call};')
+                      lines.append(f'{indent}    return {default_expr(ret_fq)};')
+                  note = f'delegating to {target_java_m["name"]}({", ".join(p[0] for p in target_java_m["params"])}) [matched {matched}/{len(aidl_m["params"])}]'
+              else:
+                  if not is_void:
+                      lines.append(f'{indent}    return {default_expr(ret_fq)};')
+                  note = 'no-op stub (missing from MmsService.java)'
+              lines.append(f'{indent}}}')
+              return '\n'.join(lines) + '\n\n', note
+
+          aidl_text = aidl_path.read_text(encoding='utf-8', errors='surrogateescape')
+          java_text = java_path.read_text(encoding='utf-8', errors='surrogateescape')
+
+          aidl_methods = parse_aidl(aidl_text)
+          print("=== IMms.aidl methods ===")
+          for name, overloads in aidl_methods.items():
+              for am in overloads:
+                  print(f"  {am['ret_raw']} {name}({', '.join(p[0] + ' ' + p[2] for p in am['params'])})")
+
+          open_brace, close_brace, clean = find_stub_body(java_text)
+          stub_methods = parse_stub_methods(java_text, clean, open_brace, close_brace)
+          by_name = {}
+          for jm in stub_methods:
+              by_name.setdefault(jm['name'], []).append(jm)
+
+          edits, logs = [], []
+          stub_indent = stub_methods[0]['indent'] if stub_methods else '        '
+          for name, aidl_list in aidl_methods.items():
+              java_list = by_name.get(name, [])
+              valid_sigs = {tuple(norm_type(p[0]) for p in x['params']) for x in aidl_list}
+              for am in aidl_list:
+                  am_sig = tuple(norm_type(p[0]) for p in am['params'])
+                  if any(tuple(norm_type(p[0]) for p in jm['params']) == am_sig for jm in java_list):
+                      continue
+                  if java_list:
+                      best_jm = max(
+                          java_list,
+                          key=lambda jm: (align_args(am['params'], jm['params'])[1], -abs(len(jm['params']) - len(am['params']))),
+                      )
+                      for jm in java_list:
+                          jm_sig = tuple(norm_type(p[0]) for p in jm['params'])
+                          if jm_sig not in valid_sigs:
+                              for s, e in jm['override_spans']:
+                                  ls = java_text.rfind('\n', 0, s) + 1
+                                  prefix_is_ws = java_text[ls:s].strip() == ''
+                                  e2 = e
+                                  while e2 < len(java_text) and java_text[e2] in ' \t\r':
+                                      e2 += 1
+                                  if prefix_is_ws and e2 < len(java_text) and java_text[e2] == '\n':
+                                      edits.append((ls, e2 + 1, ''))
+                                  else:
+                                      edits.append((s, e2, ''))
+                      wrapper, note = make_wrapper(am, best_jm, best_jm['indent'])
+                      edits.append((best_jm['line_start'], best_jm['line_start'], wrapper))
+                      logs.append(f"PATCHED {name}({', '.join(p[0] for p in am['params'])}) -> {note}")
+                  else:
+                      wrapper, note = make_wrapper(am, None, stub_indent)
+                      edits.append((close_brace, close_brace, '\n' + wrapper))
+                      logs.append(f"ADDED {name}({', '.join(p[0] for p in am['params'])}) -> {note}")
+
+          if not edits:
+              print("IMms.Stub already matches IMms.aidl — no changes needed.")
+          else:
+              unique_edits = list(dict.fromkeys(edits))
+              unique_edits.sort(key=lambda x: (x[0], x[1]), reverse=True)
+              out = java_text
+              prev_start = len(out) + 1
+              for s, e, repl in unique_edits:
+                  if e > prev_start:
+                      raise RuntimeError(f"Overlapping edit detected: ({s}, {e}) vs {prev_start}")
+                  out = out[:s] + repl + out[e:]
+                  prev_start = s
+              java_path.write_text(out, encoding='utf-8', errors='surrogateescape')
+              print("=== Applied IMms.Stub patches ===")
+              for line in logs:
+                  print(" ", line)
+          PYEOF
+
+          echo "=== Diff on MmsService.java ==="
+          diff -u /tmp/MmsService.java.bak "$MMS_JAVA" || true
+          rm -f /tmp/MmsService.java.bak
+
+      - name: Patch TelephonyPermissions.isShell (Fix 99% Build Error)
+        run: |
+          set -e
+          cd ~/android
+          python3 - <<'PYEOF'
+          import difflib
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def strip_comments_and_strings_mask(text):
+              pattern = re.compile(
+                  r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+              )
+              return pattern.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+
+          def is_shell_defined():
+              tp_files = []
+              for base in ("frameworks/opt/telephony", "frameworks/base", "frameworks/libs"):
+                  bp = Path(base)
+                  if bp.exists():
+                      tp_files.extend(sorted(bp.rglob("TelephonyPermissions.java")))
+              if not tp_files:
+                  print("WARNING: No TelephonyPermissions.java found under frameworks/{opt/telephony,base,libs}.")
+                  return None
+              for tp in tp_files:
+                  mask = strip_comments_and_strings_mask(
+                      tp.read_text(encoding="utf-8", errors="ignore")
+                  )
+                  if re.search(r'\bboolean\s+isShell\s*\(\s*(?:final\s+)?int\b', mask):
+                      print(f"Found isShell(int) in {tp}; skipping patch.")
+                      return True
+              print("isShell(int) missing from:", ", ".join(str(p) for p in tp_files))
+              return False
+
+          def replace_is_shell_calls(java_text):
+              mask = strip_comments_and_strings_mask(java_text)
+              target_re = re.compile(
+                  r'(?<![\w$])(?:com\.android\.internal\.telephony\.)?TelephonyPermissions\.isShell\s*\('
+              )
+              edits = []
+              pos = 0
+              while True:
+                  m = target_re.search(mask, pos)
+                  if not m:
+                      break
+                  start = m.start()
+                  if start > 0 and mask[start - 1] == '.':
+                      pos = m.end()
+                      continue
+                  open_paren = m.end() - 1
+                  depth = 1
+                  i = open_paren + 1
+                  n = len(mask)
+                  has_top_comma = False
+                  while i < n and depth > 0:
+                      ch = mask[i]
+                      if ch == '(':
+                          depth += 1
+                      elif ch == ')':
+                          depth -= 1
+                      elif ch == ',' and depth == 1:
+                          has_top_comma = True
+                      i += 1
+                  if depth != 0 or has_top_comma:
+                      pos = m.end()
+                      continue
+                  close_paren = i - 1
+                  arg_expr = java_text[open_paren + 1 : close_paren].strip()
+                  if not arg_expr:
+                      pos = m.end()
+                      continue
+                  repl = f"(android.os.UserHandle.getAppId({arg_expr}) == android.os.Process.SHELL_UID)"
+                  edits.append((start, close_paren + 1, repl))
+                  pos = close_paren + 1
+
+              if not edits:
+                  return java_text, 0
+              out = java_text
+              for s, e, repl in reversed(edits):
+                  out = out[:s] + repl + out[e:]
+              return out, len(edits)
+
+          def main():
+              if is_shell_defined() is True:
+                  return
+
+              res = subprocess.run(
+                  [
+                      "grep", "-rl", "--include=*.java",
+                      "--exclude-dir=tests", "--exclude-dir=test",
+                      r"TelephonyPermissions\.isShell", "packages/",
+                  ],
+                  capture_output=True, text=True,
+              )
+              candidates = sorted(p for p in res.stdout.splitlines() if p.strip())
+              if not candidates:
+                  print("No candidate files found under packages/.")
+                  return
+
+              total_edits = 0
+              for rel in candidates:
+                  path = Path(rel)
+                  text = path.read_text(encoding="utf-8", errors="ignore")
+                  mask = strip_comments_and_strings_mask(text)
+                  has_import = re.search(
+                      r'^\s*(?:import\s+com\.android\.internal\.telephony\.(?:TelephonyPermissions|\*)\s*;|package\s+com\.android\.internal\.telephony\s*;)',
+                      mask, re.MULTILINE,
+                  )
+                  has_fqcn = "com.android.internal.telephony.TelephonyPermissions.isShell" in mask
+                  if not has_import and not has_fqcn:
+                      print(f"Skipping {rel} (does not reference com.android.internal.telephony.TelephonyPermissions)")
+                      continue
+                  if re.search(r'TelephonyPermissions\s*::\s*isShell\b', mask):
+                      print(f"WARNING: Method reference TelephonyPermissions::isShell found in {rel}")
+
+                  patched, count = replace_is_shell_calls(text)
+                  if count > 0:
+                      path.write_text(patched, encoding="utf-8")
+                      total_edits += count
+                      print(f"Patched {count} call(s) in {rel}")
+                      for line in difflib.unified_diff(
+                          text.splitlines(), patched.splitlines(),
+                          fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm="",
+                      ):
+                          print(line)
+
+              print(f"Total replacements: {total_edits}")
+
+          main()
+          PYEOF
+
+          echo "=== Any remaining TelephonyPermissions.isShell hits outside packages/ ==="
+          grep -rn --include='*.java' 'TelephonyPermissions\.isShell' frameworks/ vendor/ 2>/dev/null || echo "None"
+
+      - name: Build crDroid
+        run: |
+          set +e
+          set -o pipefail
+          cd ~/android
+
+          (
+            while true; do
+              sleep 60
+              echo "=== [$(date -u +%H:%M:%S)] MEM: $(free -h | awk '/Mem:/ {print $3"/"$2}') | SWAP: $(free -h | awk '/Swap:/ {print $3"/"$2}') | DISK FREE /: $(df -h / | awk 'NR==2 {print $4}') | /mnt: $(df -h /mnt | awk 'NR==2 {print $4}') ==="
+            done
+          ) &
+          WATCHDOG_PID=$!
+
+          # Safe live cleaner: never touches *.o during compilation or *.jar/*.dex at any stage;
+          # prunes symbols/LINKED/unstripped/duplicate APKs (incl. product & system_ext) and stale temp files;
+          # releases swap & *.o files once services.jar (~98.5%) or installed-files.txt (~99.9%) is built.
+          (
+            PRODUCT_OUT="/home/runner/out/target/product/${{ inputs.device }}"
+            SYM_DIR="$PRODUCT_OUT/symbols"
+            OBJ_DIR="$PRODUCT_OUT/obj"
+            SOONG_INT="/home/runner/out/soong/.intermediates"
+            SOONG_TMP="/home/runner/out/soong/.temp"
+            while true; do
+              sleep 4
+
+              if { [ -s "$PRODUCT_OUT/system/framework/services.jar" ] || [ -s "$PRODUCT_OUT/installed-files.txt" ]; } && [ ! -f /tmp/final_pack_cleaned ]; then
+                touch /tmp/final_pack_cleaned
+                echo "=== [$(date -u +%H:%M:%S)] Java framework built: releasing swap & finished .o files ==="
+                sudo swapoff /swapfile /mnt/swapfile 2>/dev/null || true
+                sudo losetup -D 2>/dev/null || true
+                sudo rm -f /swapfile /mnt/swapfile
+                find "$SOONG_INT" "$OBJ_DIR" -name '*.o' -type f -size +16k 2>/dev/null | while IFS= read -r f; do
+                  MTIME=$(stat -c %Y "$f" 2>/dev/null) || continue
+                  truncate -s 0 "$f" 2>/dev/null || continue
+                  touch -d "@$MTIME" "$f" 2>/dev/null || true
+                done
+              fi
+
+              if [ -d "$SOONG_TMP" ]; then
+                find "$SOONG_TMP" -mindepth 1 -mmin +15 -exec rm -rf {} + 2>/dev/null || true
+              fi
+
+              find "$SYM_DIR" -type f -size +0c 2>/dev/null | while IFS= read -r f; do
+                REL="${f#$SYM_DIR/}"
+                TEXTPROTO="$OBJ_DIR/PACKAGING/elf_symbol_mapping_intermediates/${REL}.textproto"
+                if [ -s "$TEXTPROTO" ]; then
+                  MTIME=$(stat -c %Y "$f" 2>/dev/null) || continue
+                  truncate -s 0 "$f" 2>/dev/null || continue
+                  touch -d "@$MTIME" "$f" 2>/dev/null || true
+                fi
+              done
+
+              find "$OBJ_DIR" -path '*/LINKED/*' -type f -size +256k -mmin +1 2>/dev/null | while IFS= read -r f; do
+                BASE=$(basename "$f")
+                INTER_DIR=$(dirname "$(dirname "$f")")
+                if [ -s "$INTER_DIR/$BASE" ]; then
+                  MTIME=$(stat -c %Y "$f" 2>/dev/null) || continue
+                  truncate -s 0 "$f" 2>/dev/null || continue
+                  touch -d "@$MTIME" "$f" 2>/dev/null || true
+                fi
+              done
+
+              NDK_STEMS=$(find "$SOONG_INT" -type d -name '*.ndk' 2>/dev/null | sed 's|.*/||; s|\.ndk$||' | sort -u)
+              find "$SOONG_INT" -path '*/unstripped/*' ! -path '*_dylib/*' ! -path '*_rlib/*' ! -name '*.dylib.so' ! -name '*.rlib' -type f -size +256k -mmin +1 2>/dev/null | while IFS= read -r f; do
+                BASE=$(basename "$f")
+                STEM="${BASE%.*}"
+                case "$STEM" in
+                  libc|libm|libdl|liblog|libz|libstdc++|libEGL|libGLESv1_CM|libGLESv2|libGLESv3|libvulkan|libOpenSLES|libOpenMAXAL|libandroid|libjnigraphics|libmediandk|libcamera2ndk|libaaudio|libamidi|libbinder_ndk|libnativehelper|libnativewindow|libneuralnetworks|libsync|libicu) continue ;;
+                esac
+                if printf '%s\n' "$NDK_STEMS" | grep -qxF "$STEM"; then
+                  continue
+                fi
+                VARIANT_DIR=$(dirname "$(dirname "$f")")
+                if [ -s "$VARIANT_DIR/$BASE" ] || [ -s "$VARIANT_DIR/stripped/$BASE" ]; then
+                  MTIME=$(stat -c %Y "$f" 2>/dev/null) || continue
+                  truncate -s 0 "$f" 2>/dev/null || continue
+                  touch -d "@$MTIME" "$f" 2>/dev/null || true
+                fi
+              done
+
+              PART_DIRS=()
+              for pd in "$PRODUCT_OUT/system" "$PRODUCT_OUT/vendor" "$PRODUCT_OUT/product" "$PRODUCT_OUT/system_ext"; do
+                [ -d "$pd" ] && PART_DIRS+=( "$pd" )
+              done
+              if [ "${#PART_DIRS[@]}" -gt 0 ]; then
+                find "$OBJ_DIR/APPS" -maxdepth 2 -name 'package.apk' -type f -size +256k -mmin +1 2>/dev/null | while IFS= read -r f; do
+                  APP_DIR=$(basename "$(dirname "$f")")
+                  APP_NAME="${APP_DIR%_intermediates}"
+                  INSTALLED=$(find "${PART_DIRS[@]}" -maxdepth 4 -name "${APP_NAME}.apk" -type f -size +0c -print -quit 2>/dev/null)
+                  if [ -n "$INSTALLED" ] && [ ! "$f" -nt "$INSTALLED" ]; then
+                    MTIME=$(stat -c %Y "$f" 2>/dev/null) || continue
+                    truncate -s 0 "$f" 2>/dev/null || continue
+                    touch -d "@$MTIME" "$f" 2>/dev/null || true
+                  fi
+                done
+              fi
+            done
+          ) &
+          SYM_PRUNE_PID=$!
+
+          BUILD_CMD='
+            set -e
+            set -o pipefail
+
+            set_swap() {
+              local target_mb="$1"
+              sudo swapoff /swapfile /mnt/swapfile 2>/dev/null || true
+              sudo losetup -D 2>/dev/null || true
+              sudo rm -f /swapfile /mnt/swapfile
+              if [ "$target_mb" -gt 0 ]; then
+                local root_free_mb mnt_free_mb swap_path free_mb max_mb mb
+                root_free_mb=$(df -Pm / | awk "NR==2 {print \$4}")
+                mnt_free_mb=$(df -Pm /mnt | awk "NR==2 {print \$4}")
+                if [ "$mnt_free_mb" -gt "$root_free_mb" ]; then
+                  swap_path="/mnt/swapfile"
+                  free_mb="$mnt_free_mb"
+                else
+                  swap_path="/swapfile"
+                  free_mb="$root_free_mb"
+                fi
+                # Always leave at least 10 GB free headroom on the swap volume
+                max_mb=$((free_mb - 10240))
+                if [ "$max_mb" -lt 2048 ]; then
+                  max_mb=$((free_mb - 4096))
+                fi
+                mb="$target_mb"
+                if [ "$mb" -gt "$max_mb" ]; then
+                  mb="$max_mb"
+                fi
+                if [ "$mb" -gt 0 ]; then
+                  echo "Allocating ${mb} MiB swap on ${swap_path} (free before: ${free_mb} MiB)"
+                  sudo dd if=/dev/zero of="$swap_path" bs=1M count="$mb" status=none
+                  sudo chmod 600 "$swap_path"
+                  sudo mkswap "$swap_path" >/dev/null
+                  if ! sudo swapon "$swap_path" 2>/dev/null; then
+                    LOOP_DEV=$(sudo losetup --find --show "$swap_path")
+                    sudo swapon "$LOOP_DEV"
+                  fi
+                fi
+              fi
+            }
+            trap "set_swap 0" EXIT
+
+            # Clear cached finder paths so stale Android.mk entries never linger
+            rm -rf /home/runner/out/.module_paths
+
+            echo "=== chromium-webview before mka nothing ==="
+            ls -la external/chromium-webview || true
+            if [ -L external/chromium-webview/Android.mk ] && [ ! -e external/chromium-webview/Android.mk ]; then
+              echo "WARNING: Removing dangling symlink external/chromium-webview/Android.mk -> $(readlink external/chromium-webview/Android.mk)"
+              rm -f external/chromium-webview/Android.mk
+            fi
+
+            # Stage 1: Up to 12 GB swap for Soong + Kati graph generation
+            set_swap 12288
+            source build/envsetup.sh
+            lunch "lineage_${{ inputs.product }}-${{ inputs.build_type }}"
+            mka nothing 2>&1 | tee /tmp/build.log
+
+            # Stage 2: Downsize swap to up to 7 GB (frees 5 GB for Ninja compile outputs)
+            set_swap 7168
+
+            PRODUCT_OUT="/home/runner/out/target/product/${{ inputs.device }}"
+            mkdir -p "$PRODUCT_OUT"
+            if [ -f "device/tcl/${{ inputs.device }}/prebuilts/dtb.img" ]; then
+              cp "device/tcl/${{ inputs.device }}/prebuilts/dtb.img" "$PRODUCT_OUT/dtb.img"
+            fi
+
+            df -h / /mnt
+            free -h
+            if ! mka ${{ inputs.target }} -j4 2>&1 | tee -a /tmp/build.log | awk "/=== \[|FAILED:|error:/ { print; next } /^\[ *[0-9]+% / { if (++c % 250 == 0) print }"; then
+              if [ -s "$PRODUCT_OUT/system/framework/services.jar" ] || [ -s "$PRODUCT_OUT/installed-files.txt" ]; then
+                echo "=== Retrying final image packaging after freeing swap & .o files ==="
+                set_swap 0
+                rm -rf /home/runner/out/soong/.temp/tmp* 2>/dev/null || true
+                find /home/runner/out/soong/.intermediates "$PRODUCT_OUT/obj" -name "*.o" -type f -size +16k 2>/dev/null | while IFS= read -r f; do
+                  MTIME=$(stat -c %Y "$f" 2>/dev/null) || continue
+                  truncate -s 0 "$f" 2>/dev/null || continue
+                  touch -d "@$MTIME" "$f" 2>/dev/null || true
+                done
+                df -h / /mnt
+                mka ${{ inputs.target }} -j4 2>&1 | tee -a /tmp/build.log | awk "/=== \[|FAILED:|error:/ { print; next } /^\[ *[0-9]+% / { if (++c % 250 == 0) print }"
+              else
+                exit 1
+              fi
+            fi
+
+            set_swap 0
+            trap - EXIT
+          '
+
+          if [ "${{ inputs.enable_build_limit }}" = "true" ]; then
+            echo "Build time limit ENABLED (295m safety cutoff with checkpointing)."
+            timeout --signal=TERM 295m bash -c "$BUILD_CMD"
+          else
+            echo "Build time limit DISABLED (running continuously up to GitHub runner limit)."
+            bash -c "$BUILD_CMD"
+          fi
+          BUILD_EXIT=$?
+
+          sudo swapoff /swapfile /mnt/swapfile 2>/dev/null || true
+          sudo losetup -D 2>/dev/null || true
+          sudo rm -f /swapfile /mnt/swapfile
+          kill "$SYM_PRUNE_PID" "$WATCHDOG_PID" 2>/dev/null || true
+
+          set -e
+          if [ "$BUILD_EXIT" -eq 0 ]; then
+            echo "Build completed successfully!"
+            exit 0
+          elif [ "${{ inputs.enable_build_limit }}" = "true" ] && { [ "$BUILD_EXIT" -eq 124 ] || [ "$BUILD_EXIT" -eq 143 ]; }; then
+            echo "Build reached 4h55m safety limit. Streaming checkpoint chunks to GitHub Release..."
+            mkdir -p /tmp/ckpt
+            rm -rf /home/runner/out/soong/.temp/*
+            gh release delete "$CHECKPOINT_TAG" --repo "$STORAGE_REPO" --yes --cleanup-tag || true
+            sleep 5
+            gh release create "$CHECKPOINT_TAG" \
+              --repo "$STORAGE_REPO" \
+              --title "crDroid ${{ env.MANIFEST_BRANCH }} Build Checkpoint" \
+              --notes "Auto-generated build checkpoint"
+            sleep 5
+
+            TAR_DIRS=( /home/runner/out )
+            ROOT_DEV=$(df -P / | awk 'NR==2 {print $1}')
+            MNT_DEV=$(df -P /mnt | awk 'NR==2 {print $1}')
+            if [ "$ROOT_DEV" != "$MNT_DEV" ] && [ -d /mnt/out_ext ]; then
+              TAR_DIRS+=( /mnt/out_ext )
+            fi
+
+            set -o pipefail
+            tar -cPf - --exclude='*/symbols/*' --exclude='*/.temp/*' "${TAR_DIRS[@]}" \
+              | zstd -3 -T0 \
+              | split -b 1900M --filter='
+                cat > /tmp/ckpt/$FILE
+                for attempt in 1 2 3 4; do
+                  if gh release upload "$CHECKPOINT_TAG" /tmp/ckpt/$FILE --repo "$STORAGE_REPO" --clobber; then
+                    rm -f /tmp/ckpt/$FILE
+                    exit 0
+                  fi
+                  echo "Upload attempt $attempt failed for $FILE, retrying in 10s..."
+                  sleep 10
+                done
+                exit 1
+              ' - out_checkpoint.tar.zst.part_
+
+            echo "Checkpoint saved. Re-run with resume_from_checkpoint=true."
+            exit 1
+          else
+            echo "Build failed with exit code $BUILD_EXIT"
+            df -h / /mnt || true
+            tail -n 150 /tmp/build.log || true
+            exit "$BUILD_EXIT"
+          fi
+
+      - name: Upload Finished Images to GitHub Release
+        if: success()
+        run: |
+          set -e
+          PRODUCT_OUT="/home/runner/out/target/product/${{ inputs.device }}"
+          TARGET_SLUG=$(echo "${{ inputs.target }}" | tr ' ' '-')
+          RELEASE_TAG="crdroid-${MANIFEST_BRANCH}-${{ inputs.device }}-${TARGET_SLUG}-$(date +%Y%m%d-%H%M)"
+          ASSETS=()
+
+          shopt -s nullglob
+          ASSETS+=( "$PRODUCT_OUT"/crDroidAndroid-*.zip )
+          shopt -u nullglob
+
+          for img in boot.img system.img vendor.img product.img recovery.img vbmeta.img dtbo.img; do
+            if [ -f "$PRODUCT_OUT/$img" ]; then
+              ASSETS+=( "$PRODUCT_OUT/$img" )
+            fi
+          done
+
+          if [ -n "${ASSETS[*]}" ]; then
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" --repo "$STORAGE_REPO" --title "$RELEASE_TAG"
+          fi
+
+      - name: Upload GitHub Actions Artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crdroid-${{ env.MANIFEST_BRANCH }}-${{ inputs.device }}-${{ inputs.target }}
+          if-no-files-found: warn
+          path: |
+            /home/runner/out/target/product/${{ inputs.device }}/crDroidAndroid-*.zip
+            /home/runner/out/target/product/${{ inputs.device }}/boot.img
+            /home/runner/out/target/product/${{ inputs.device }}/system.img
+            /home/runner/out/target/product/${{ inputs.device }}/vendor.img
+            /home/runner/out/target/product/${{ inputs.device }}/product.img
+            /home/runner/out/target/product/${{ inputs.device }}/recovery.img
